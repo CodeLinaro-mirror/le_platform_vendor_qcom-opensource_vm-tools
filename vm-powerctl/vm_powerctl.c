@@ -3,7 +3,8 @@
 //
 // vm_powerctl.c - Send a power control command (shutdown or reboot) to a
 //                 Gunyah VM via the VMM power key service. Waits for the
-//                 VM process to exit.
+//                 VM process to exit, then falls back to SIGKILL and waits
+//                 for the GVM to be destroyed.
 //
 // Usage:
 //   vm_powerctl -v <vmid> -k <shutdown|reboot> -p <qcrosvm_pid>
@@ -22,12 +23,13 @@
 // Exit codes:
 //   0  - Success (VM exited cleanly, or action does not terminate the VM)
 //   1  - Argument validation error
-//   2  - Timeout reached, qcrosvm process still running
+//   2  - Timeout reached, GVM not destroyed after killing qcrosvm
 //   3  - VMM API call failed (connect or power-key request returned an error)
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -51,6 +53,10 @@
 #define MAX_VMID                255
 #define MAX_PID                 4194304   /* PID_MAX on Linux */
 #define POLL_INTERVAL_MS        500     /* 0.5 s between liveness checks */
+#define FALLBACK_TIMEOUT_SEC    30      /* wait for GVM destroyed after SIGKILL */
+#define EXIT_OK                 0       /* exit code: success */
+#define EXIT_TIMEOUT            2       /* exit code: timeout reached */
+#define EXIT_VMM_ERROR          3       /* exit code: VMM API failed */
 
 // ---------------------------------------------------------------------------
 // Power-key mapping
@@ -203,8 +209,8 @@ static int pid_alive(pid_t pid)
 // start_time: time the power key was sent, used to report elapsed time.
 //
 // Returns:
-//   0  - process exited within timeout
-//   2  - timed out, process still running
+//   EXIT_OK      - process exited within timeout
+//   EXIT_TIMEOUT - timed out, process still running
 // ---------------------------------------------------------------------------
 static int wait_for_vm_exit(pid_t pid, unsigned int timeout_sec, time_t start_time)
 {
@@ -212,7 +218,7 @@ static int wait_for_vm_exit(pid_t pid, unsigned int timeout_sec, time_t start_ti
 
     if (!pid_alive(pid)) {
         log_kmsg("qcrosvm process %d already exited", (int)pid);
-        return 0;
+        return EXIT_OK;
     }
 
     log_kmsg("waiting for qcrosvm process %d to exit (timeout=%us)", (int)pid, timeout_sec);
@@ -220,7 +226,7 @@ static int wait_for_vm_exit(pid_t pid, unsigned int timeout_sec, time_t start_ti
     for (unsigned int i = 0; i < max_iters; i++) {
         if (!pid_alive(pid)) {
             log_kmsg("qcrosvm process %d exited after %lds", (int)pid, (long)(time(NULL) - start_time));
-            return 0;
+            return EXIT_OK;
         }
         ms_sleep(POLL_INTERVAL_MS);
     }
@@ -261,7 +267,92 @@ static int wait_for_vm_exit(pid_t pid, unsigned int timeout_sec, time_t start_ti
         closedir(dir);
     }
 
-    return 2;
+    return EXIT_TIMEOUT;
+}
+
+// ---------------------------------------------------------------------------
+// Fallback: kill qcrosvm and wait for VMM to report the GVM destroyed
+// ---------------------------------------------------------------------------
+static pthread_mutex_t g_destroy_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_destroy_cond  = PTHREAD_COND_INITIALIZER;
+static int             g_gvm_destroyed;
+
+static int gvm_destroyed_cb(uint32_t vmid, vmm_event_t event, void *priv_data)
+{
+    uint32_t want = *(uint32_t *)priv_data;
+
+    if (vmid != want || !(event & GVM_SHUTDOWN_LEVEL_2))
+        return 0;
+
+    pthread_mutex_lock(&g_destroy_mutex);
+    g_gvm_destroyed = 1;
+    pthread_cond_signal(&g_destroy_cond);
+    pthread_mutex_unlock(&g_destroy_mutex);
+    return 0;
+}
+
+// Returns EXIT_OK if the GVM is destroyed, EXIT_TIMEOUT on timeout,
+// EXIT_VMM_ERROR on VMM API error.
+static int kill_and_wait_for_gvm_destroyed(uint32_t vmid, pid_t pid)
+{
+    vmm_subscribe_attr_t attr = { 0 };
+    static uint32_t cb_vmid;
+    void *handle = NULL;
+    struct timespec ts;
+    int ret;
+
+    cb_vmid = vmid;
+    ret = vmm_client_connect("vm_powerctl", VMM_SERVICE_SERVER, &handle);
+    if (ret != (int)EOK) {
+        log_kmsg("error: failed to connect to VMM service (ret=%d)", ret);
+        handle = NULL;
+    } else {
+        attr.event_cb_func = gvm_destroyed_cb;
+        attr.event_mask = GVM_SHUTDOWN_LEVEL_2;
+        attr.level = LEVEL_0;
+        attr.priv_data = &cb_vmid;
+        attr.sync = true;
+        ret = vmm_subscribe_event_notification(handle, 1, &cb_vmid, &attr);
+        if (ret != (int)EOK) {
+            log_kmsg("error: failed to subscribe GVM_SHUTDOWN_LEVEL_2 (ret=%d)", ret);
+            (void)vmm_client_disconnect(handle);
+            handle = NULL;
+        }
+    }
+
+    /*
+     * Kill is best-effort: do it even if we could not connect/subscribe,
+     * so qcrosvm goes down. Without a subscription nothing sets
+     * g_gvm_destroyed, so the destroy state is unknown (EXIT_VMM_ERROR).
+     */
+    log_kmsg("fallback: killing qcrosvm process %d", (int)pid);
+    if (kill(pid, SIGKILL) != 0 && errno != ESRCH)
+        log_kmsg("error: failed to kill qcrosvm process %d: %s", (int)pid, strerror(errno));
+
+    /* handle is non-NULL beyond this point, safe to unsubscribe below */
+    if (!handle) {
+        log_kmsg("GVM vmid=%u destroy state unknown, no VMM subscription", vmid);
+        return EXIT_VMM_ERROR;
+    }
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += FALLBACK_TIMEOUT_SEC;
+
+    pthread_mutex_lock(&g_destroy_mutex);
+    ret = 0;
+    while (!g_gvm_destroyed && ret == 0)
+        ret = pthread_cond_timedwait(&g_destroy_cond, &g_destroy_mutex, &ts);
+    ret = g_gvm_destroyed ? EXIT_OK : EXIT_TIMEOUT;
+    pthread_mutex_unlock(&g_destroy_mutex);
+
+    if (ret == EXIT_OK)
+        log_kmsg("GVM vmid=%u is destroyed", vmid);
+    else
+        log_kmsg("error: GVM vmid=%u not destroyed after %ds", vmid, FALLBACK_TIMEOUT_SEC);
+
+    (void)vmm_unsubscribe_event_notification(handle, 1, &cb_vmid);
+    (void)vmm_client_disconnect(handle);
+    return ret;
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +516,13 @@ int main(int argc, char *argv[])
     // Step 2: Wait for qcrosvm main process to exit
     // -----------------------------------------------------------------------
     ret = wait_for_vm_exit(args.qcrosvm_pid, args.timeout_sec, start_time);
+    if (ret == EXIT_TIMEOUT) {
+        log_kmsg("qcrosvm did not exit in time, falling back to kill");
+        ret = kill_and_wait_for_gvm_destroyed(args.vmid, args.qcrosvm_pid);
+        log_kmsg("Kill qcrosvm completed, ret=%d", ret);
+    } else {
+        log_kmsg("qcrosvm exited gracefully, ret=%d", ret);
+    }
 
 out:
     if (g_kmsg_fd >= 0)
