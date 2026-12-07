@@ -5,7 +5,7 @@
 Description=Generate GvmInfo image for LA GVM
 DefaultDependencies=no
 Before=qcrosvm.service
-After=sys-kernel-debug.mount
+After=sys-kernel-debug.mount ar-audio-service.service awe-audio.service
 Requires=sys-kernel-debug.mount
 
 [Service]
